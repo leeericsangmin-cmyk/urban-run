@@ -269,6 +269,10 @@ export function generateCityMap(
   // A. Avenue patrol vehicles: scaled by difficulty level
   // River-border avenues (first & last) have denser patrols to discourage edge-hugging;
   // middle avenues (center of the gridline) have slightly lighter density for cleaner weaving.
+  // Vehicles patrol continuously along the full avenue so oncoming top-to-bottom traffic flows smoothly.
+  const fullAveMinY = streetPositions[0];
+  const fullAveMaxY = streetPositions[streetPositions.length - 1] + 90;
+
   for (let a = 0; a < avenuePositions.length; a++) {
     const ax = avenuePositions[a];
     const isStartAve = a === spawnAveIdx;
@@ -276,6 +280,7 @@ export function generateCityMap(
     const isCenterAvenue = a >= 2 && a <= 4;
     const segments = Math.max(9, Math.floor(numStreetRows / 4));
     const segHeight = (streetPositions[streetPositions.length - 1] - streetPositions[0]) / segments;
+    let aveVehIdx = 0;
 
     for (let s = 0; s < segments; s++) {
       const minY = streetPositions[0] + s * segHeight;
@@ -304,8 +309,12 @@ export function generateCityMap(
         }
       }
 
-      // First vehicle in segment
-      const goingDown = (a + s) % 2 === 0;
+      // First vehicle in segment: ensure every avenue reliably has oncoming top-to-bottom (DOWN) traffic
+      const goingDown =
+        !isGuideMode && difficulty === 'easy'
+          ? aveVehIdx % 4 !== 3
+          : aveVehIdx % 3 !== 2;
+      aveVehIdx++;
       const initialY1 = minY + (0.12 + ((a * 7 + s * 13) % 40) / 100) * (maxY - minY);
       const spec1 = getVehicleConfig(obsId);
       const baseAveSpeed = isGuideMode ? 1.4 : (difficulty === 'easy' ? 2.5 : difficulty === 'normal' ? 2.7 : 3.0);
@@ -322,8 +331,8 @@ export function generateCityMap(
         width: spec1.width,
         honking: false,
         honkCooldown: 0,
-        minPos: minY,
-        maxPos: maxY,
+        minPos: fullAveMinY,
+        maxPos: fullAveMaxY,
         avenueOrStreetName: cfg.avenueNames[a % cfg.avenueNames.length],
       });
 
@@ -358,6 +367,9 @@ export function generateCityMap(
         const initialY2 = minY + (0.55 + ((a * 11 + s * 17) % 35) / 100) * (maxY - minY);
         const spec2 = getVehicleConfig(obsId);
         const baseSecSpeed = isGuideMode ? 1.3 : (difficulty === 'easy' ? 2.4 : difficulty === 'normal' ? 2.6 : 2.9);
+        // If primary went UP, send secondary DOWN so dual-vehicle segments always include oncoming traffic
+        const secondGoingDown = !goingDown ? true : aveVehIdx % 2 === 0;
+        aveVehIdx++;
 
         obstacles.push({
           id: `veh_ave_${obsId++}`,
@@ -365,14 +377,14 @@ export function generateCityMap(
           vehicleType: spec2.vehicleType,
           x: ax,
           y: initialY2,
-          direction: isRiverAvenue && difficulty === 'easy' ? (!goingDown ? 'DOWN' : 'UP') : (goingDown ? 'DOWN' : 'UP'),
+          direction: secondGoingDown ? 'DOWN' : 'UP',
           speed: (baseSecSpeed + ((a * 2 + s) % 3) * (isGuideMode ? 0.15 : 0.35) + spec2.speedBonus * (isGuideMode ? 0.2 : 1)) * speedMult,
           length: spec2.length,
           width: spec2.width,
           honking: false,
           honkCooldown: 0,
-          minPos: minY,
-          maxPos: maxY,
+          minPos: fullAveMinY,
+          maxPos: fullAveMaxY,
           avenueOrStreetName: cfg.avenueNames[a % cfg.avenueNames.length],
         });
       }
@@ -397,6 +409,8 @@ export function generateCityMap(
         const initialY3 = minY + (0.8 + ((a * 5 + s * 9) % 15) / 100) * (maxY - minY);
         const spec3 = getVehicleConfig(obsId);
         const baseThirdSpeed = difficulty === 'normal' ? 2.75 : 3.1;
+        const thirdGoingDown = aveVehIdx % 2 === 0;
+        aveVehIdx++;
 
         obstacles.push({
           id: `veh_ave_${obsId++}`,
@@ -404,14 +418,14 @@ export function generateCityMap(
           vehicleType: spec3.vehicleType,
           x: ax,
           y: initialY3,
-          direction: !goingDown ? 'DOWN' : 'UP',
+          direction: thirdGoingDown ? 'DOWN' : 'UP',
           speed: (baseThirdSpeed + (a % 3) * 0.3 + spec3.speedBonus) * speedMult,
           length: spec3.length,
           width: spec3.width,
           honking: false,
           honkCooldown: 0,
-          minPos: minY,
-          maxPos: maxY,
+          minPos: fullAveMinY,
+          maxPos: fullAveMaxY,
           avenueOrStreetName: cfg.avenueNames[a % cfg.avenueNames.length],
         });
       }
@@ -428,11 +442,35 @@ export function generateCityMap(
     const minX = avenuePositions[0];
     const maxX = avenuePositions[avenuePositions.length - 1];
 
-    // In standard EASY mode (outside guide): 1 out of 4 cross-streets has a vehicle
+    // In standard EASY mode (outside guide): 1 out of 4 cross-streets has a vehicle.
+    // Repurpose 1 in 5 of these (zero extra obstacles) as oncoming top-to-bottom traffic on inner avenues.
     if (!isGuideMode && difficulty === 'easy') {
       if (row % 4 !== 0) continue;
-      const initialX1 = minX + (((row * 43) % 75) / 100) * (maxX - minX);
       const specS1 = getVehicleConfig(obsId);
+      const repurposeAsDown = row % 20 === 0 && row < streetPositions.length - 8;
+
+      if (repurposeAsDown) {
+        const innerAveIdx = 1 + ((row / 20) % (numAvenues - 2));
+        obstacles.push({
+          id: `veh_ave_${obsId++}`,
+          type: 'taxi',
+          vehicleType: specS1.vehicleType,
+          x: avenuePositions[innerAveIdx],
+          y: sy,
+          direction: 'DOWN',
+          speed: (2.4 + (row % 3) * 0.25 + specS1.speedBonus) * speedMult,
+          length: specS1.length,
+          width: specS1.width,
+          honking: false,
+          honkCooldown: 0,
+          minPos: fullAveMinY,
+          maxPos: fullAveMaxY,
+          avenueOrStreetName: cfg.avenueNames[innerAveIdx % cfg.avenueNames.length],
+        });
+        continue;
+      }
+
+      const initialX1 = minX + (((row * 43) % 75) / 100) * (maxX - minX);
 
       obstacles.push({
         id: `veh_st_${obsId++}`,

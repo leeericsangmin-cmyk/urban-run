@@ -45,6 +45,9 @@ const DEFAULT_SPEED = 4.55;
 // Slight speed boost when holding a direction/control key (desktop) or sliding/holding in a direction (mobile)
 const HOLD_BOOST_MULTIPLIER = 1.3;
 const SWIPE_BOOST_DURATION = 0.65;
+// Slow health recovery after cleanly avoiding all obstacles for a stretch
+const HEALTH_REGEN_DELAY_SECONDS = 5.0;
+const HEALTH_REGEN_RATE_PER_SEC = 2.5;
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
   district,
@@ -105,6 +108,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const fogYRef = useRef<number>(0);
   const fogGraceTimerRef = useRef<number>(1.5);
   const hasReportedFirstObstacleRef = useRef<boolean>(false);
+  // Tracks uninterrupted obstacle-free avoidance time for slow health recovery
+  const avoidStreakTimerRef = useRef<number>(0);
+  const healFeedbackAccumRef = useRef<number>(0);
 
   // Initialize or reset game map & player state
   useEffect(() => {
@@ -161,6 +167,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     touchHeldDirectionRef.current = 'NONE';
     swipeBoostDirRef.current = 'NONE';
     swipeBoostTimerRef.current = 0;
+    avoidStreakTimerRef.current = 0;
+    healFeedbackAccumRef.current = 0;
   }, [district, effectiveDifficulty, isGuideMode]);
 
   // Clear active hold/slide boost states whenever paused
@@ -648,6 +656,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         stats.blocksTraversed = Math.floor(stats.distanceFeet / 250);
 
         // 4. Urban Obstacles: Native lightweight vanilla JS collision math
+        let hitObstacleThisFrame = false;
+
         map.obstacles.forEach((obs) => {
           if (obs.type === 'taxi') {
             const obsStep = obs.speed * frameScale;
@@ -693,6 +703,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             // Circular radius / bounding box collision check
             const collisionDist = p.radius + obs.width * 0.45;
             if (distToPlayer < collisionDist) {
+              hitObstacleThisFrame = true;
               if (p.invincibleTimer <= 0) {
                 // Standalone Patience Meter reduction logic (-35 patience on hit)
                 p.hp = Math.max(0, p.hp - 35);
@@ -717,6 +728,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             }
 
             if (distToPlayer < p.radius + crowdRadius) {
+              hitObstacleThisFrame = true;
               p.slowTimer = 0.55; // Apply slow-down
               // Gradual light patience drain when pushing through crowd
               p.hp = Math.max(0, p.hp - dt * 2.5);
@@ -728,6 +740,31 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             }
           }
         });
+
+        // 4B. Slow Health Recovery after avoiding obstacles cleanly for a sustained stretch
+        if (hitObstacleThisFrame) {
+          avoidStreakTimerRef.current = 0;
+          healFeedbackAccumRef.current = 0;
+        } else if (p.hp > 0 && p.hp < p.maxHp) {
+          avoidStreakTimerRef.current += dt;
+          if (avoidStreakTimerRef.current >= HEALTH_REGEN_DELAY_SECONDS) {
+            const prevHp = p.hp;
+            p.hp = Math.min(p.maxHp, p.hp + HEALTH_REGEN_RATE_PER_SEC * dt);
+            healFeedbackAccumRef.current += p.hp - prevHp;
+            if (
+              healFeedbackAccumRef.current >= 5 ||
+              (p.hp >= p.maxHp && healFeedbackAccumRef.current >= 1)
+            ) {
+              const healedDisplay = Math.max(1, Math.round(healFeedbackAccumRef.current));
+              addFloatingText(p.x, p.y - 16, `+${healedDisplay} HP`, '#16a34a');
+              spawnParticles(p.x, p.y, 4, 'heart', '#16a34a');
+              healFeedbackAccumRef.current = 0;
+            }
+          }
+        } else {
+          avoidStreakTimerRef.current = 0;
+          healFeedbackAccumRef.current = 0;
+        }
 
         // Game Over Trigger
         if (p.hp <= 0) {
