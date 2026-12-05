@@ -30,7 +30,7 @@ export const STORAGE_KEYS = {
 
 export const OFFLINE_PASS_DURATION_MS = 24 * 60 * 60 * 1000; // 1 Day (24 Hours)
 export const CLOCK_ROLLBACK_TOLERANCE_MS = 10 * 60 * 1000; // 10 Minutes
-export const ONLINE_CHECK_TIMEOUT_MS = 12_000; // 12 Seconds (handles Cloud Run cold starts)
+export const ONLINE_CHECK_TIMEOUT_MS = 6_000; // 6s per attempt (~12.8s across retry for cold starts)
 export const STATUS_ENDPOINT = './version.json';
 
 interface StatusPayload {
@@ -306,13 +306,18 @@ async function isValidActiveResponse(response: Response): Promise<boolean> {
   }
 }
 
+type FetchStatusOutcome = 'active' | 'rejected' | 'network_error' | 'server_error';
+
 /**
  * Single fetch attempt against `./version.json` with cache-busting and timeout.
+ * Distinguishes between:
+ * - 'active': HTTP 200 same-origin with explicit active JSON payload
+ * - 'rejected': server responded with 401/403/404/410, cross-origin redirect, HTML error page,
+ *   invalid JSON, or explicit kill/discontinued flag
+ * - 'server_error': transient HTTP 5xx response
+ * - 'network_error': no HTTP response received at all (internet cut off, dead Wi-Fi, timeout)
  */
-async function fetchStatusOnce(): Promise<{
-  ok: boolean;
-  shouldRetry: boolean;
-}> {
+async function fetchStatusOnce(): Promise<FetchStatusOutcome> {
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), ONLINE_CHECK_TIMEOUT_MS);
 
@@ -333,34 +338,48 @@ async function fetchStatusOnce(): Promise<{
 
     window.clearTimeout(timeoutId);
 
-    // Explicit unpublish / unauthorized / gone responses should NOT be retried
+    // Explicit unpublish / unauthorized / gone responses -> immediate server rejection
     if (
       response.status === 401 ||
       response.status === 403 ||
       response.status === 404 ||
       response.status === 410
     ) {
-      return { ok: false, shouldRetry: false };
+      return 'rejected';
     }
 
-    // Transient 5xx (e.g., cold start warmup) gets 1 retry
+    // Transient 5xx (e.g., cold start warmup)
     if (response.status >= 500) {
-      return { ok: false, shouldRetry: true };
+      return 'server_error';
     }
 
     const valid = await isValidActiveResponse(response);
-    return { ok: valid, shouldRetry: false };
+    return valid ? 'active' : 'rejected';
   } catch {
     window.clearTimeout(timeoutId);
-    // Network blip or cold-start timeout -> allow 1 retry
-    return { ok: false, shouldRetry: true };
+    // No HTTP response reached (signal dropped, dead Wi-Fi, airplane mode, timeout)
+    return 'network_error';
   }
 }
 
 /**
+ * Evaluates offline fallback eligibility under the 1-Day Short Offline Pass.
+ */
+async function evaluateOfflineFallback(): Promise<KillSwitchCheckResult> {
+  if (!isKillSwitchLocked() && isOfflinePassValid()) {
+    return { allowed: true, discontinued: false };
+  }
+  await triggerKillSwitchAndWipe();
+  return { allowed: false, discontinued: true };
+}
+
+/**
  * Runs the "Instant Check When Online + 1-Day Short Offline Pass" verification.
- * Online mode always verifies against the live server first (so a freshly published
- * app overrides any stale local lock, while an unpublished app immediately wipes & locks).
+ * - Online & server confirms active: clears any stale lock, refreshes 1-day pass, allows play.
+ * - Online & server rejects (401/403/404/410, login redirect, HTML error, invalid JSON, kill flag):
+ *   immediately executes full wipe & permanent lockout.
+ * - Offline OR pure network failure (no HTTP response reached due to dropped internet/dead zone):
+ *   allows smooth offline play while the 1-Day Short Offline Pass is valid (wipes only if missing/expired).
  */
 export async function evaluateKillSwitch(): Promise<KillSwitchCheckResult> {
   if (inFlightCheck) {
@@ -372,28 +391,20 @@ export async function evaluateKillSwitch(): Promise<KillSwitchCheckResult> {
 
     // 1. Offline Mode -> Respect existing lock & enforce 1-Day Short Offline Pass
     if (!online) {
-      if (!isKillSwitchLocked() && isOfflinePassValid()) {
-        return { allowed: true, discontinued: false };
-      }
-      await triggerKillSwitchAndWipe();
-      return { allowed: false, discontinued: true };
+      return evaluateOfflineFallback();
     }
 
-    // 2. Online Mode -> Always verify live server first (with 1 retry for cold starts)
-    let attempt = await fetchStatusOnce();
-    if (!attempt.ok && attempt.shouldRetry) {
+    // 2. Online Mode -> Verify live server first (with 1 retry for cold starts / transient blips)
+    let outcome = await fetchStatusOnce();
+    if (outcome === 'network_error' || outcome === 'server_error') {
       await delay(800);
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        if (!isKillSwitchLocked() && isOfflinePassValid()) {
-          return { allowed: true, discontinued: false };
-        }
-        await triggerKillSwitchAndWipe();
-        return { allowed: false, discontinued: true };
+        return evaluateOfflineFallback();
       }
-      attempt = await fetchStatusOnce();
+      outcome = await fetchStatusOnce();
     }
 
-    if (attempt.ok) {
+    if (outcome === 'active') {
       clearKillSwitchLock();
       safeSetStorage(STORAGE_KEYS.LAST_VERIFIED_ONLINE_AT, String(Date.now()));
       try {
@@ -404,14 +415,23 @@ export async function evaluateKillSwitch(): Promise<KillSwitchCheckResult> {
       return { allowed: true, discontinued: false };
     }
 
-    // If connectivity dropped mid-request and browser now reports offline, check 1-Day Offline Pass
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      if (!isKillSwitchLocked() && isOfflinePassValid()) {
-        return { allowed: true, discontinued: false };
-      }
+    // Actual server rejection (unpublished / 401 / 403 / 404 / 410 / redirect / invalid JSON / kill flag)
+    if (outcome === 'rejected') {
+      await triggerKillSwitchAndWipe();
+      return { allowed: false, discontinued: true };
     }
 
-    // Unpublished / invalid / unreachable while online -> immediate full wipe & permanent lockout
+    // Pure network error (no HTTP response received because connection cut off / dead zone)
+    // or unreachable 5xx -> fall back to the 1-Day Short Offline Pass instead of wiping the SW cache
+    if (outcome === 'network_error') {
+      return evaluateOfflineFallback();
+    }
+
+    // Persistent 5xx server error while online -> fall back to offline pass if offline, otherwise wipe
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return evaluateOfflineFallback();
+    }
+
     await triggerKillSwitchAndWipe();
     return { allowed: false, discontinued: true };
   };
